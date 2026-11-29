@@ -12,6 +12,16 @@ autoscaling:
   # Percent of the pod's CPU *request* (25m below), averaged over all pods.
   targetCPUUtilizationPercentage: 60
 
+# Scheduling. All off by default, so the chart still works on any cluster.
+# Needs a multi-arch image tag (an image index with linux/amd64 and linux/arm64), otherwise the pod
+# on the other architecture cannot pull the image ("no match for platform").
+spreadAcrossArchitectures: false
+# Example for the "apps" Karpenter pool of the arc-training cluster (see eks-arc/apps.tf):
+#   nodeSelector: { karpenter.sh/nodepool: apps }
+#   tolerations: [{ key: dedicated, operator: Equal, value: apps, effect: NoSchedule }]
+nodeSelector: {}
+tolerations: []
+
 image:
   repository: 643220021564.dkr.ecr.eu-north-1.amazonaws.com/eks-arc-demo
   # Empty = use the chart's appVersion, which CI sets to the image tag built in the same run.

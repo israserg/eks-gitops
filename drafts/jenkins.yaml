@@ -1,0 +1,98 @@
+# DRAFT, not deployed: this folder is outside root/, so Argo CD ignores it.
+# Move it to root/jenkins.yaml only after the prerequisites below exist (all in eks-arc/jenkins.tf):
+#   1. EBS CSI driver add-on + a "gp3" StorageClass      (the Jenkins home PVC needs it)
+#   2. Namespaces "jenkins" and "jenkins-agents" (+ LimitRange/ResourceQuota on the agents one)
+#   3. Secret "jenkins-admin" in namespace "jenkins"      (keys: jenkins-admin-user, jenkins-admin-password)
+#   4. Karpenter NodePool + EC2NodeClass "jenkins", tainted dedicated=jenkins:NoSchedule
+#
+# Application "jenkins": Jenkins controller in the cluster; build agents are short-lived pods.
+# Third-party chart straight from the Jenkins project repo (same pattern as metrics-server.yaml).
+# Chart 5.14.2 = Jenkins 2.580.3 (LTS, JDK 25).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: jenkins
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://charts.jenkins.io
+    chart: jenkins
+    targetRevision: 5.14.2
+    helm:
+      valuesObject:
+        controller:
+          # Builds never run on the controller (it holds credentials and job history).
+          numExecutors: 0
+
+          # The admin secret is created by Terraform, not by the chart. Argo CD renders charts with
+          # "helm template", so the chart's random-password logic would generate a NEW password on
+          # every sync. Keys in the secret: jenkins-admin-user, jenkins-admin-password.
+          admin:
+            createSecret: false
+            existingSecret: jenkins-admin
+
+          # Lands on the system node: Karpenter nodes are tainted, and the controller does not
+          # tolerate the taints. The system node is shared with Argo CD, ARC and Karpenter,
+          # so keep requests honest and the memory limit above the JVM heap.
+          # "cpu: null" removes the chart's default 2000m CPU limit (limits only throttle).
+          resources:
+            requests: { cpu: 250m, memory: 1Gi }
+            limits: { cpu: null, memory: 2Gi }
+          # Heap = 60% of the 2Gi limit, leaving room for metaspace, threads and the plugin installer.
+          javaOpts: "-XX:MaxRAMPercentage=60.0"
+
+          # Default is 2 minutes. Plugin download through the NAT plus first start takes longer.
+          probes:
+            startupProbe:
+              failureThreshold: 30 # x 10s = 5 minutes
+
+          # Reached with "kubectl port-forward" (use 8081, Argo CD already uses 8080):
+          #   kubectl -n jenkins port-forward svc/jenkins 8081:8080
+          serviceType: ClusterIP
+
+        persistence:
+          enabled: true
+          storageClass: gp3 # created by Terraform together with the EBS CSI driver
+          size: 8Gi
+
+        # Agents are pods in their own namespace, created on demand by the Kubernetes plugin
+        # (the chart configures that "cloud" for us through Configuration as Code).
+        agent:
+          namespace: jenkins-agents
+          websocket: true # agents connect over the normal HTTP port, no extra port 50000
+          containerCap: 2 # max concurrent agent pods; keeps within the NodePool's vCPU cap
+          # Karpenter node pool "jenkins" only (see Terraform). The toleration is needed because
+          # that pool is tainted. IMPORTANT: this applies to the default pod template only.
+          # A Jenkinsfile that defines its own pod (agent { kubernetes { yaml ... } }) must repeat
+          # the nodeSelector and toleration, or its pod can land on the system node.
+          nodeSelector:
+            karpenter.sh/nodepool: jenkins
+          yamlTemplate: |-
+            apiVersion: v1
+            kind: Pod
+            spec:
+              tolerations:
+              - key: dedicated
+                operator: Equal
+                value: jenkins
+                effect: NoSchedule
+
+        # ServiceAccount the agent pods run as. Later, Pod Identity can link it to an IAM role
+        # (e.g. ECR push), the same way arc-runner works in eks-arc/ecr.tf.
+        serviceAccountAgent:
+          create: true
+          name: jenkins-agent
+
+        # Role/RoleBinding that let the controller manage pods in the agents namespace.
+        rbac:
+          create: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: jenkins
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
