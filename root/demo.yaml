@@ -49,7 +49,7 @@ spec:
 
         image:
           # The deploy knob: a multi-arch image tag, i.e. an image index (see the header).
-          tag: jenkins-REPLACE-WITH-A-REAL-TAG
+          tag: 1.0.5-54803db
   destination:
     server: https://kubernetes.default.svc
     namespace: demo
